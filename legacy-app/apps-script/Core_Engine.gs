@@ -14,11 +14,70 @@
 // 시트를 사람이 직접 고쳤거나 낱개 저장 중 집계가 한 번이라도 실패했을 때를 대비한 주기적
 // 정합성 재계산. 개별 저장 경로(submitWebAttendance 등)는 더 이상 이 트리거에 의존하지 않는다.
 function runScheduledAttendance() {
-  // 실시간 저장(withAttendanceLock_)과 같은 잠금을 써서, 이 전체 재계산이 한창 돌고 있는 중에
+  // 실시간 저장(withAttendanceLock_)과 같은 잠금을 써서, 이 점검이 한창 돌고 있는 중에
   // 태깅/수동 처리 저장이 같은 시트를 동시에 건드리다 서로 느려지거나 꼬이는 일을 막는다.
+  // (과거 버그: 자동 트리거가 매번 "학기 전체 기록"을 지우고 다시 쓰는 무거운 syncAttendance()를
+  // 돌렸는데, 한 달치 기록만 쌓여도 그 한 번이 1~6분씩 걸렸다. 구글 앱스스크립트 실행시간 한도
+  // (6분)를 넘기면 강제 종료되는데, 이 함수는 출결결과를 '먼저 지우고' 나중에 다시 채우는
+  // 방식이라 하필 그 사이에 잘리면 시트가 비거나 일부만 채워진 채로 남는다. 그래서 자동
+  // 트리거는 이제 최근 며칠치만 보는 syncRecentAttendance_()를 쓰고, 전체(지우고 다시 쓰는)
+  // syncAttendance()는 QR 메뉴에서 사람이 직접 누를 때만 쓴다.)
   withAttendanceLock_(function () {
-    syncAttendance();
+    // createResultUpserter_()는 출결결과의 최근 500줄만 보고 "이미 있는 줄"을 찾는다. 여러
+    // 날짜를 한꺼번에 돌리면 그 날짜 수만큼 고유 키가 늘어나 500줄 밖으로 밀려날 수 있으므로,
+    // 당일만 대상으로 해서 window 크기와 맞춘다 - 실시간 저장이 이미 그날그날 바로 반영해주니
+    // 이 점검은 "혹시 빠진 게 있으면 당일 안에서 보정" 정도면 충분하다.
+    syncRecentAttendance_(1);
   });
+}
+
+// 최근 N일치만 다시 맞춘다 - 출결결과 전체를 지우지 않고, 실시간 저장과 같은 upsert 방식으로
+// 그 날짜들의 줄만 고쳐 쓴다. 웹앱응답도 전체가 아니라 최근 분량만 읽으므로, 기록이 아무리
+// 쌓여도 이 작업의 비용은 항상 "최근 며칠치" 크기로 고정된다.
+function syncRecentAttendance_(recentDays) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var webSheet = ss.getSheetByName('웹앱응답');
+  if (!webSheet) return;
+  var lastRow = webSheet.getLastRow();
+  if (lastRow < 2) return;
+
+  var WINDOW_ROWS = 4000; // 하루 최대 792줄 기준으로, 며칠치를 넉넉히 담을 분량
+  var startRow = Math.max(2, lastRow - WINDOW_ROWS + 1);
+  var data = webSheet.getRange(startRow, 1, lastRow - startRow + 1, 8).getValues();
+
+  var tz = Session.getScriptTimeZone();
+  var today = new Date();
+  var cutoff = new Date(today.getFullYear(), today.getMonth(), today.getDate() - recentDays);
+  var cutoffKey = Utilities.formatDate(cutoff, tz, 'yyyy-MM-dd');
+
+  var byKey = {};
+  for (var i = 0; i < data.length; i++) {
+    var row = data[i];
+    var studentId = cleanStudentId(row[1]);
+    var dateRaw = row[5];
+    if (!studentId || !dateRaw) continue;
+    var dateKey = normalizeDateText(dateRaw);
+    if (dateKey < cutoffKey) continue; // 최근 범위보다 오래된 줄은 건너뛴다
+
+    var status = decodeAttendanceStatus_(row[6]);
+    if (!status) continue;
+    var period = String(row[4] || '').trim();
+    var day = String(row[3] || '').trim();
+    var note = String(row[7] || '').trim();
+    var timestamp = row[0];
+    var key = dateKey + '|' + period + '|' + studentId;
+    var prev = byKey[key];
+    if (!prev || new Date(timestamp).getTime() >= new Date(prev.timestamp).getTime()) {
+      byKey[key] = { dateKey: dateKey, day: day, period: period, studentId: studentId, status: status, note: note, timestamp: timestamp };
+    }
+  }
+
+  var writer = createResultUpserter_();
+  Object.keys(byKey).forEach(function (key) {
+    var r = byKey[key];
+    writer.upsert(r.dateKey, r.period, r.studentId, r.status, r.note, r.timestamp);
+  });
+  writer.finalize();
 }
 
 // 거의 동시에 들어온 저장 요청 두 개가 "아직 이 줄이 없네" → 둘 다 새 줄을 만드는 식으로
@@ -317,13 +376,21 @@ function syncAttendance() {
     return String(a[4]).localeCompare(String(b[4]), 'ko');
   });
 
-  resultSheet.clearContents();
+  // 먼저 통째로 비우고(clearContents) 나서 다시 채우면, 사람 손으로 "전체 갱신"을 눌렀다가
+  // 데이터가 많아 실행시간 한도(6분)를 넘겨 중간에 끊길 경우 시트가 빈 채로 남는다. 그래서
+  // 새 내용을 먼저 그대로 덮어쓰고, 이전 시트가 더 길었을 때 남는 꼬리만 마지막에 지운다 -
+  // 중간에 끊겨도 이미 써넣은 부분은 그대로 안전하게 남는다.
+  var previousLastRow = resultSheet.getLastRow();
   resultSheet.getRange(1, 1, 1, resultHeader.length).setValues([resultHeader]);
   if (rows.length > 0) {
     resultSheet.getRange(2, 1, rows.length, resultHeader.length).setValues(rows);
     resultSheet.getRange(2, 1, rows.length, 1).setNumberFormat('yyyy. m. d');
     resultSheet.getRange(2, 2, rows.length, 1).setNumberFormat('@STRING@');
     resultSheet.getRange(2, 5, rows.length, 1).setNumberFormat('@STRING@');
+  }
+  var newLastRow = rows.length + 1;
+  if (previousLastRow > newLastRow) {
+    resultSheet.getRange(newLastRow + 1, 1, previousLastRow - newLastRow, Math.max(resultSheet.getLastColumn(), resultHeader.length)).clearContent();
   }
 
   updateTeacherApprovalCheck();
@@ -600,7 +667,8 @@ function updateTeacherApprovalCheck() {
     return String(a[5]).localeCompare(String(b[5]), 'ko');
   });
 
-  checkSheet.clearContents();
+  // syncAttendance()와 같은 이유로, 먼저 비우지 않고 덮어쓴 뒤 남는 꼬리만 지운다.
+  var previousLastRow = checkSheet.getLastRow();
   checkSheet.getRange(1, 1, 1, header.length).setValues([header]);
   if (finalRows.length > 0) {
     checkSheet.getRange(2, 1, finalRows.length, 11).setValues(finalRows);
@@ -608,6 +676,10 @@ function updateTeacherApprovalCheck() {
     checkSheet.getRange(2, 2, finalRows.length, 1).setNumberFormat('@STRING@');
     var rule = SpreadsheetApp.newDataValidation().requireValueInList(['Y', 'N'], true).setAllowInvalid(false).build();
     checkSheet.getRange(2, 9, finalRows.length, 1).setDataValidation(rule);
+  }
+  var newLastRow = finalRows.length + 1;
+  if (previousLastRow > newLastRow) {
+    checkSheet.getRange(newLastRow + 1, 1, previousLastRow - newLastRow, Math.max(checkSheet.getLastColumn(), header.length)).clearContent();
   }
 }
 
