@@ -2060,8 +2060,11 @@ class MainActivity : ComponentActivity() {
                     conn.requestMethod = "POST"
                     conn.doOutput = true
                     conn.instanceFollowRedirects = true
-                    conn.connectTimeout = 45000
-                    conn.readTimeout = 45000
+                    // 서버는 저장 잠금을 최대 50초까지 기다렸다가 응답한다(withAttendanceLock_).
+                    // 여기 타임아웃이 그보다 짧으면, 서버가 막 성공시키려는 순간에 앱이 먼저
+                    // 포기해버려서 "타임아웃"만 보고 실제로는 처리됐는지도 모르게 된다.
+                    conn.connectTimeout = 70000
+                    conn.readTimeout = 70000
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                     OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body.toString()); it.flush() }
 

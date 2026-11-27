@@ -14,7 +14,11 @@
 // 시트를 사람이 직접 고쳤거나 낱개 저장 중 집계가 한 번이라도 실패했을 때를 대비한 주기적
 // 정합성 재계산. 개별 저장 경로(submitWebAttendance 등)는 더 이상 이 트리거에 의존하지 않는다.
 function runScheduledAttendance() {
-  syncAttendance();
+  // 실시간 저장(withAttendanceLock_)과 같은 잠금을 써서, 이 전체 재계산이 한창 돌고 있는 중에
+  // 태깅/수동 처리 저장이 같은 시트를 동시에 건드리다 서로 느려지거나 꼬이는 일을 막는다.
+  withAttendanceLock_(function () {
+    syncAttendance();
+  });
 }
 
 // 거의 동시에 들어온 저장 요청 두 개가 "아직 이 줄이 없네" → 둘 다 새 줄을 만드는 식으로
@@ -25,7 +29,7 @@ function runScheduledAttendance() {
 function withAttendanceLock_(fn) {
   var lock = LockService.getScriptLock();
   try {
-    // 기기가 여러 대라 5분 전송 주기가 우연히 겹칠 수 있으므로, 20초보다 넉넉하게 기다린다.
+    // 기기가 여러 대라 전송 주기가 우연히 겹칠 수 있으므로, 20초보다 넉넉하게 기다린다.
     // 저장 자체는 가벼워졌으니(요청당 한두 번의 시트 쓰기) 여러 기기가 줄 서도 보통 몇 초 안에
     // 전부 끝난다 - 그래도 못 넘기면 그건 정말 뭔가 막혀 있는 것이다.
     lock.waitLock(50000);
@@ -330,7 +334,7 @@ function syncAttendance() {
 // 방식), 학기가 지나 기록이 쌓일수록 그 한 번의 저장이 점점 느려져서 휴대폰에서 타임아웃이
 // 자주 뜨게 된다. 그래서 실제 저장 경로(submitWebAttendance, saveAndroidAttendance,
 // markAbsentByTeacher)는 이제 이 upsert 함수들로 "그 학생의 그 줄 하나"만 찾아 고치거나 한 줄만
-// 추가한다. 전체 재계산·정렬·레거시 폼응답 반영은 5분 트리거(runScheduledAttendance)와
+// 추가한다. 전체 재계산·정렬·레거시 폼응답 반영은 30분 트리거(runScheduledAttendance)와
 // QR 메뉴의 수동 갱신에서만 돈다 - 둘 다 사용자가 응답을 기다리는 요청이 아니므로 느려도 된다.
 // ─────────────────────────────────────────────
 
@@ -359,7 +363,7 @@ function createResultUpserter_() {
   // "오늘" 줄들이 항상 맨 끝에 몰려 있고 그날 실시간으로 추가되는 줄도 계속 그 뒤에 붙는다 -
   // 즉 "최근 N줄"은 사실상 "당일 기록"과 거의 같다. 전교생(264명)이 3타임을 전부 채워도
   // 하루 최대 792줄이라, 500줄이면 당일 기록은 충분히 다 들어온다.
-  // 이보다 오래된 날짜를 고치는 드문 경우엔 새 줄이 하나 더 생길 수 있지만, 5분마다 도는
+  // 이보다 오래된 날짜를 고치는 드문 경우엔 새 줄이 하나 더 생길 수 있지만, 주기적으로 도는
   // syncAttendance() 전체 재계산이 웹앱응답 원본을 기준으로 항상 중복 없이 다시 정리해 준다.
   var RECENT_WINDOW_ROWS = 500;
   var startRow = Math.max(2, lastRow - RECENT_WINDOW_ROWS + 1);

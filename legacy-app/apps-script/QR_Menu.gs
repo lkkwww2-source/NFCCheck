@@ -162,11 +162,14 @@ function menuShowWebAppLinksDialog() {
 function menuInstallScheduledAttendanceTrigger() {
   return qrMenuRun_('출결 자동갱신 트리거 설치', function () {
     qrMenuDeleteTriggersByHandler_('runScheduledAttendance');
+    // 출결결과 전체를 지우고 다시 쓰는 무거운 작업이라(학기가 지날수록 점점 느려짐), 5분마다
+    // 돌리면 실시간 저장과 너무 자주 겹친다. 실시간 저장은 이미 그때그때 출결결과/담임허락체크를
+    // 바로 갱신하므로, 이 전체 재계산은 정합성 점검용으로 30분이면 충분하다.
     ScriptApp.newTrigger('runScheduledAttendance')
       .timeBased()
-      .everyMinutes(5)
+      .everyMinutes(30)
       .create();
-    return 'runScheduledAttendance 5분 간격 자동 실행 트리거를 설치했습니다.';
+    return 'runScheduledAttendance 30분 간격 자동 실행 트리거를 설치했습니다.';
   }, true);
 }
 
