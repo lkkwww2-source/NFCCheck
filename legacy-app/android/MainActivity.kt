@@ -2152,6 +2152,19 @@ class MainActivity : ComponentActivity() {
                     val jsonResponse = JSONObject(response)
                     if (jsonResponse.optString("result", "fail") == "success") {
                         val dataArray = jsonResponse.optJSONArray("data")
+
+                        // 새로고침을 누르면 flushPendingSends()의 전송과 이 조회가 동시에 돌 수
+                        // 있다. 아직 서버 쓰기가 끝나기 전에 이 응답이 먼저 도착하면, 서버 값에는
+                        // 방금 체크한 기록이 없는 게 당연한데 - 예전에는 여기서 화면을 통째로
+                        // 서버 값으로 덮어써버려서, 방금 체크한 기록이 화면에서 잠깐 사라졌다가
+                        // 다음 새로고침에야 다시 나타나는 것처럼 보였다. 그래서 아직 전송 확인이
+                        // 안 된(pendingSends) 슬롯은 서버 값으로 덮어쓰지 않고 지금 화면 값을 그대로 둔다.
+                        val before = HashMap(dailyStatusMap)
+                        val pendingSlotsForDate = pendingSends
+                            .filter { it.dateKey == dateText }
+                            .map { it.studentNum to it.slotName }
+                            .toSet()
+
                         dailyStatusMap.clear()
                         if (dataArray != null) {
                             for (i in 0 until dataArray.length()) {
@@ -2162,6 +2175,8 @@ class MainActivity : ComponentActivity() {
                                 val recordTime = obj.optString("recordTime").take(5)
                                 val displayText = if (status == "출석" || status == "지각") "$status ($recordTime)" else status
 
+                                if ((sNum to slotName) in pendingSlotsForDate) continue // 전송 확인 전 - 서버 값으로 덮어쓰지 않는다
+
                                 val current = dailyStatusMap[sNum] ?: DailyStatus()
                                 dailyStatusMap[sNum] = when (slotName) {
                                     "방과후" -> current.copy(afterSchool = displayText)
@@ -2171,6 +2186,18 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                        // 건너뛴(전송 확인 전) 슬롯은 새로고침 전 화면에 보이던 값을 그대로 복원한다.
+                        pendingSlotsForDate.forEach { (sNum, slotName) ->
+                            val prior = before[sNum] ?: return@forEach
+                            val current = dailyStatusMap[sNum] ?: DailyStatus()
+                            dailyStatusMap[sNum] = when (slotName) {
+                                "방과후" -> current.copy(afterSchool = prior.afterSchool)
+                                "야간1" -> current.copy(night1 = prior.night1)
+                                "야간2" -> current.copy(night2 = prior.night2)
+                                else -> current
+                            }
+                        }
+
                         statusMessage.value = if (dailyStatusMap.isEmpty()) "✅ $dateText 기록 없음 (명부 로드 완료)" else "✅ $dateText 기록 ${dailyStatusMap.size}건 로드 완료!"
                         // 화면에서 처리했지만 시트 반영이 확인되지 않은 기록이 있으면, 방금 받아온
                         // 시트의 실제 상태와 대조해서 누락된 것만 다시 전송한다.
